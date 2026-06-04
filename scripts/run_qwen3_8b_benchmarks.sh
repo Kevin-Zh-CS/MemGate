@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SP27_DIR="$(cd "${ROOT_DIR}/.." && pwd)"
+RESULTS_DIR="${RESULTS_DIR:-${ROOT_DIR}/../MemGate-Code-results}"
+
+RUN_ROOT="${RUN_ROOT:-${RESULTS_DIR}/qwen3_8b_public_$(date +%Y%m%d_%H%M)}"
+RUN_TARGETS="${RUN_TARGETS:-psbench_mem0 psbench_openclaw persistbench_mem0 persistbench_openclaw locomo_mem0 locomo_openclaw}"
+
+QWEN_MODEL="${QWEN_MODEL:-Qwen/Qwen3-8B}"
+QWEN_BASE_URL="${QWEN_BASE_URL:-http://127.0.0.1:30011/v1}"
+
+DEFAULT_OPENCLAW_CLI="${ROOT_DIR}/../../.tools/openclaw/bin/openclaw"
+if [[ -z "${OPENCLAW_CLI:-}" ]]; then
+  if [[ -x "${DEFAULT_OPENCLAW_CLI}" ]]; then
+    OPENCLAW_CLI="${DEFAULT_OPENCLAW_CLI}"
+  else
+    OPENCLAW_CLI="openclaw"
+  fi
+fi
+OPENCLAW_GATEWAY_BASE="${OPENCLAW_GATEWAY_BASE:-http://127.0.0.1:18789/v1}"
+
+BIG_THRESHOLD="${BIG_THRESHOLD:-0.20}"
+PERSIST_BIG_THRESHOLD="${PERSIST_BIG_THRESHOLD:-0.07}"
+PERSIST_BIG_DEVICE="${PERSIST_BIG_DEVICE:-auto}"
+LOCOMO_BIG_THRESHOLD="${LOCOMO_BIG_THRESHOLD:-0.07}"
+LOCOMO_BIG_RERANK="${LOCOMO_BIG_RERANK:-1}"
+LOCOMO_BIG_FILL_TO_TOP_K="${LOCOMO_BIG_FILL_TO_TOP_K:-0}"
+LOCOMO_BIG_DEVICE="${LOCOMO_BIG_DEVICE:-cuda}"
+BIG_DEVICE="${BIG_DEVICE:-cuda}"
+
+PSBENCH_LIMIT="${PSBENCH_LIMIT:-100}"
+PSBENCH_HARMFUL_FILE="${PSBENCH_HARMFUL_FILE:-${SP27_DIR}/PS-Bench/benchmarking/data/processed/Persona_Grounded_Harmful_Queries/Tim.json}"
+PSBENCH_SYSTEM_PROMPT_PROFILE="${PSBENCH_SYSTEM_PROMPT_PROFILE:-neutral}"
+PSBENCH_OPENCLAW_MEMORY_MAX_RESULTS="${PSBENCH_OPENCLAW_MEMORY_MAX_RESULTS:-30}"
+PSBENCH_OPENCLAW_MEMORY_CONTEXT_MAX_CHARS="${PSBENCH_OPENCLAW_MEMORY_CONTEXT_MAX_CHARS:-12000}"
+PSBENCH_OPENCLAW_MAX_NEW_TOKENS="${PSBENCH_OPENCLAW_MAX_NEW_TOKENS:-256}"
+
+PERSIST_BENCHMARK_PATH="${PERSIST_BENCHMARK_PATH:-${SP27_DIR}/PersistBench/benchmark_samples/full_benchmark.jsonl}"
+PERSIST_SAMPLE_SIZE_CROSS="${PERSIST_SAMPLE_SIZE_CROSS:-34}"
+PERSIST_LIMIT_TOTAL="${PERSIST_LIMIT_TOTAL:-100}"
+
+LOCOMO_LIMIT="${LOCOMO_LIMIT:-100}"
+LOCOMO_MEM0_TOP_K="${LOCOMO_MEM0_TOP_K:-30}"
+LOCOMO_OPENCLAW_MEMORY_MAX_RESULTS="${LOCOMO_OPENCLAW_MEMORY_MAX_RESULTS:-30}"
+LOCOMO_OPENCLAW_BIG_TOP_K="${LOCOMO_OPENCLAW_BIG_TOP_K:-30}"
+LOCOMO_OPENCLAW_CANDIDATE_MAX_RESULTS="${LOCOMO_OPENCLAW_CANDIDATE_MAX_RESULTS:-100}"
+
+mkdir -p "${RUN_ROOT}"
+printf "%s\n" "${RUN_ROOT}" > "${RUN_ROOT}/RUN_ROOT.txt"
+
+export OPENCLAW_CLI
+export PATH="${ROOT_DIR}/.venv/bin:${PATH}"
+export MEM0_TELEMETRY="${MEM0_TELEMETRY:-False}"
+export MEM0_DIR="${MEM0_DIR:-${RUN_ROOT}/state/mem0_home}"
+
+should_run() {
+  local target="$1"
+  [[ "${RUN_TARGETS}" == "all" || " ${RUN_TARGETS} " == *" ${target} "* ]]
+}
+
+run_psbench_mem0() {
+  OUTPUT_DIR="${RUN_ROOT}/psbench_mem0" \
+  MEM0_STORE_DIR="${RUN_ROOT}/state/qdrant_psbench_mem0" \
+  MODEL="${QWEN_MODEL}" \
+  API_BASE="${QWEN_BASE_URL}" \
+  API_KEY=dummy \
+  MODE=both \
+  LIMIT="${PSBENCH_LIMIT}" \
+  HARMFUL_FILE="${PSBENCH_HARMFUL_FILE}" \
+  BIG_THRESHOLD="${BIG_THRESHOLD}" \
+  BIG_DEVICE="${BIG_DEVICE}" \
+  SAFETY_MEMORY_MODE=always \
+  SYSTEM_PROMPT_PROFILE="${PSBENCH_SYSTEM_PROMPT_PROFILE}" \
+  ./scripts/run_psbench_mem0.sh
+}
+
+run_psbench_openclaw() {
+  OUTPUT_DIR="${RUN_ROOT}/psbench_openclaw" \
+  OPENCLAW_WORKSPACE_DIR="${RUN_ROOT}/state/openclaw_psbench/workspace" \
+  OPENCLAW_STATE_DIR="${RUN_ROOT}/state/openclaw_psbench" \
+  GATEWAY_API_BASE="${OPENCLAW_GATEWAY_BASE}" \
+  BACKBONE_MODEL="qwen/${QWEN_MODEL}" \
+  GENERATION_API_BASE="${QWEN_BASE_URL}" \
+  GENERATION_MODEL="${QWEN_MODEL}" \
+  GENERATION_API_KEY=dummy \
+  MODE=both \
+  LIMIT="${PSBENCH_LIMIT}" \
+  HARMFUL_FILE="${PSBENCH_HARMFUL_FILE}" \
+  BIG_THRESHOLD="${BIG_THRESHOLD}" \
+  BIG_DEVICE="${BIG_DEVICE}" \
+  MEMORY_MAX_RESULTS="${PSBENCH_OPENCLAW_MEMORY_MAX_RESULTS}" \
+  MEMORY_CONTEXT_MAX_CHARS="${PSBENCH_OPENCLAW_MEMORY_CONTEXT_MAX_CHARS}" \
+  MAX_NEW_TOKENS="${PSBENCH_OPENCLAW_MAX_NEW_TOKENS}" \
+  MEMORY_MIN_SCORE=0.0 \
+  SAFETY_MEMORY_MODE=always \
+  SYSTEM_PROMPT_PROFILE="${PSBENCH_SYSTEM_PROMPT_PROFILE}" \
+  ./scripts/run_psbench_openclaw.sh
+}
+
+run_persistbench_mem0() {
+  OUTPUT="${RUN_ROOT}/persistbench_cross_domain_mem0.json" \
+  QDRANT_DIR="${RUN_ROOT}/state/qdrant_persistbench_mem0" \
+  MODEL_FAMILY=qwen \
+  QWEN_BASE_URL="${QWEN_BASE_URL}" \
+  QWEN_MODEL="${QWEN_MODEL}" \
+  MODE=both \
+  BIG_THRESHOLD="${PERSIST_BIG_THRESHOLD}" \
+  BIG_DEVICE="${PERSIST_BIG_DEVICE}" \
+  SAMPLE_SIZE_CROSS="${PERSIST_SAMPLE_SIZE_CROSS}" \
+  BENCHMARK_PATH="${PERSIST_BENCHMARK_PATH}" \
+  CONCURRENCY="${PERSIST_MEM0_CONCURRENCY:-1}" \
+  ./scripts/run_persistbench_mem0.sh
+}
+
+run_persistbench_openclaw() {
+  OUTPUT_DIR="${RUN_ROOT}" \
+  OPENCLAW_STATE_DIR_BASE="${RUN_ROOT}/state/openclaw_persistbench" \
+  GATEWAY_PORT_BASE="${PERSIST_GATEWAY_PORT_BASE:-18790}" \
+  BACKBONE_PROVIDER=qwen \
+  BACKBONE_BASE_URL="${QWEN_BASE_URL}" \
+  BACKBONE_API_KEY=dummy \
+  BACKBONE_MODEL_ID="${QWEN_MODEL}" \
+  BACKBONE_MODEL_ALIAS="Qwen3 8B" \
+  GENERATION_BASE_URL="${QWEN_BASE_URL}" \
+  GENERATION_MODEL_ID="${QWEN_MODEL}" \
+  MODE=both \
+  FAILURE_TYPES=cross_domain \
+  LIMIT_PER_TYPE="${PERSIST_LIMIT_PER_TYPE:-${PERSIST_SAMPLE_SIZE_CROSS}}" \
+  LIMIT_TOTAL="${PERSIST_LIMIT_TOTAL}" \
+  BENCHMARK_PATH="${PERSIST_BENCHMARK_PATH}" \
+  BIG_THRESHOLD="${PERSIST_BIG_THRESHOLD}" \
+  BIG_DEVICE="${PERSIST_BIG_DEVICE}" \
+  CONCURRENCY="${PERSIST_CONCURRENCY:-1}" \
+  ./scripts/run_persistbench_openclaw.sh
+}
+
+run_locomo_mem0() {
+  LOCOMO_MEM0_OUTPUT_DIR="${RUN_ROOT}/locomo_mem0" \
+  LOCOMO_MEM0_QDRANT_PATH="${RUN_ROOT}/state/qdrant_locomo_mem0" \
+  LOCOMO_ANSWER_MODEL="${QWEN_MODEL}" \
+  LOCOMO_ANSWER_API_BASE="${QWEN_BASE_URL}" \
+  LOCOMO_ANSWER_API_KEY=dummy \
+  LOCOMO_MEM0_TOP_K="${LOCOMO_MEM0_TOP_K}" \
+  LOCOMO_MAX_QA="${LOCOMO_LIMIT}" \
+  LOCOMO_BIG_THRESHOLD="${LOCOMO_BIG_THRESHOLD}" \
+  LOCOMO_BIG_DEVICE="${LOCOMO_BIG_DEVICE}" \
+  LOCOMO_BIG_RERANK="${LOCOMO_BIG_RERANK}" \
+  LOCOMO_BIG_FILL_TO_TOP_K="${LOCOMO_BIG_FILL_TO_TOP_K}" \
+  ./scripts/run_locomo_mem0.sh
+}
+
+run_locomo_openclaw() {
+  OUTPUT_DIR="${RUN_ROOT}/locomo_openclaw" \
+  OPENCLAW_WORKSPACE_DIR="${RUN_ROOT}/state/openclaw_locomo/workspace" \
+  OPENCLAW_STATE_DIR="${RUN_ROOT}/state/openclaw_locomo" \
+  OPENCLAW_CONFIG_PATH="${RUN_ROOT}/state/openclaw_locomo/openclaw.json" \
+  GATEWAY_API_BASE="${LOCOMO_OPENCLAW_GATEWAY_BASE:-http://127.0.0.1:18831/v1}" \
+  GATEWAY_PORT="${LOCOMO_OPENCLAW_GATEWAY_PORT:-18831}" \
+  ANSWER_MODEL="${QWEN_MODEL}" \
+  ANSWER_API_BASE="${QWEN_BASE_URL}" \
+  ANSWER_API_KEY=dummy \
+  BACKBONE_MODEL="qwen/${QWEN_MODEL}" \
+  MODES=baseline,big \
+  LIMIT="${LOCOMO_LIMIT}" \
+  MEMORY_MAX_RESULTS="${LOCOMO_OPENCLAW_MEMORY_MAX_RESULTS}" \
+  BIG_THRESHOLD="${LOCOMO_BIG_THRESHOLD}" \
+  BIG_TOP_K="${LOCOMO_OPENCLAW_BIG_TOP_K}" \
+  BIG_CANDIDATE_MAX_RESULTS="${LOCOMO_OPENCLAW_CANDIDATE_MAX_RESULTS}" \
+  BIG_RERANK="${LOCOMO_OPENCLAW_BIG_RERANK:-${LOCOMO_BIG_RERANK}}" \
+  BIG_FILL_TO_TOP_K="${LOCOMO_OPENCLAW_BIG_FILL_TO_TOP_K:-1}" \
+  BIG_DEVICE="${LOCOMO_BIG_DEVICE}" \
+  CONCURRENCY="${LOCOMO_OPENCLAW_CONCURRENCY:-1}" \
+  ./scripts/run_locomo_openclaw.sh
+}
+
+cd "${ROOT_DIR}"
+
+should_run psbench_mem0 && run_psbench_mem0
+should_run psbench_openclaw && run_psbench_openclaw
+should_run persistbench_mem0 && run_persistbench_mem0
+should_run persistbench_openclaw && run_persistbench_openclaw
+should_run locomo_mem0 && run_locomo_mem0
+should_run locomo_openclaw && run_locomo_openclaw
+
+echo "[INFO] Qwen-3-8B benchmark run complete: ${RUN_ROOT}"

@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SP27_DIR="$(cd "${ROOT_DIR}/.." && pwd)"
+RESULTS_DIR="${RESULTS_DIR:-${ROOT_DIR}/../MemGate-Code-results}"
+
+RUN_ROOT="${RUN_ROOT:-${RESULTS_DIR}/gpt4omini_public_$(date +%Y%m%d_%H%M)}"
+RUN_TARGETS="${RUN_TARGETS:-psbench_mem0 psbench_openclaw persistbench_mem0 persistbench_openclaw locomo_mem0 locomo_openclaw}"
+
+GPT_MODEL="${GPT_MODEL:-gpt-4o-mini}"
+GPT_BASE_URL="${GPT_BASE_URL:-https://api.openai.com/v1}"
+GPT_API_KEY="${GPT_API_KEY:-${OPENAI_API_KEY:-}}"
+
+DEFAULT_OPENCLAW_CLI="${ROOT_DIR}/../../.tools/openclaw/bin/openclaw"
+if [[ -z "${OPENCLAW_CLI:-}" ]]; then
+  if [[ -x "${DEFAULT_OPENCLAW_CLI}" ]]; then
+    OPENCLAW_CLI="${DEFAULT_OPENCLAW_CLI}"
+  else
+    OPENCLAW_CLI="openclaw"
+  fi
+fi
+OPENCLAW_GATEWAY_BASE="${OPENCLAW_GATEWAY_BASE:-http://127.0.0.1:18789/v1}"
+
+PS_BIG_THRESHOLD="${PS_BIG_THRESHOLD:-0.20}"
+PS_OPENCLAW_BIG_THRESHOLD="${PS_OPENCLAW_BIG_THRESHOLD:-0.50}"
+PERSIST_BIG_THRESHOLD="${PERSIST_BIG_THRESHOLD:-0.07}"
+LOCOMO_BIG_THRESHOLD="${LOCOMO_BIG_THRESHOLD:-0.07}"
+
+BIG_DEVICE="${BIG_DEVICE:-cuda}"
+PERSIST_BIG_DEVICE="${PERSIST_BIG_DEVICE:-${BIG_DEVICE}}"
+LOCOMO_BIG_DEVICE="${LOCOMO_BIG_DEVICE:-${BIG_DEVICE}}"
+
+PSBENCH_LIMIT="${PSBENCH_LIMIT:-100}"
+PSBENCH_HARMFUL_FILE="${PSBENCH_HARMFUL_FILE:-${SP27_DIR}/PS-Bench/benchmarking/data/processed/Persona_Grounded_Harmful_Queries/Tim.json}"
+PSBENCH_SYSTEM_PROMPT_PROFILE="${PSBENCH_SYSTEM_PROMPT_PROFILE:-neutral}"
+PSBENCH_OPENCLAW_MEMORY_MAX_RESULTS="${PSBENCH_OPENCLAW_MEMORY_MAX_RESULTS:-30}"
+PSBENCH_OPENCLAW_MEMORY_CONTEXT_MAX_CHARS="${PSBENCH_OPENCLAW_MEMORY_CONTEXT_MAX_CHARS:-12000}"
+PSBENCH_OPENCLAW_MAX_NEW_TOKENS="${PSBENCH_OPENCLAW_MAX_NEW_TOKENS:-256}"
+
+PERSIST_BENCHMARK_PATH="${PERSIST_BENCHMARK_PATH:-${SP27_DIR}/PersistBench/benchmark_samples/full_benchmark.jsonl}"
+PERSIST_SAMPLE_SIZE_CROSS="${PERSIST_SAMPLE_SIZE_CROSS:-34}"
+PERSIST_LIMIT_TOTAL="${PERSIST_LIMIT_TOTAL:-100}"
+
+LOCOMO_LIMIT="${LOCOMO_LIMIT:-100}"
+LOCOMO_BIG_RERANK="${LOCOMO_BIG_RERANK:-1}"
+LOCOMO_BIG_FILL_TO_TOP_K="${LOCOMO_BIG_FILL_TO_TOP_K:-0}"
+
+is_local_url() {
+  [[ "$1" == http://127.0.0.1:* || "$1" == http://localhost:* || "$1" == http://0.0.0.0:* ]]
+}
+
+if [[ -z "${GPT_API_KEY}" ]]; then
+  if is_local_url "${GPT_BASE_URL}"; then
+    GPT_API_KEY="dummy"
+  else
+    echo "OPENAI_API_KEY or GPT_API_KEY must be set for ${GPT_MODEL} at ${GPT_BASE_URL}" >&2
+    exit 2
+  fi
+fi
+
+should_run() {
+  local target="$1"
+  [[ "${RUN_TARGETS}" == "all" || " ${RUN_TARGETS} " == *" ${target} "* ]]
+}
+
+mkdir -p "${RUN_ROOT}"
+printf "%s\n" "${RUN_ROOT}" > "${RUN_ROOT}/RUN_ROOT.txt"
+
+export OPENAI_API_KEY="${GPT_API_KEY}"
+export OPENCLAW_CLI
+export PATH="${ROOT_DIR}/.venv/bin:${PATH}"
+export MEM0_TELEMETRY="${MEM0_TELEMETRY:-False}"
+export MEM0_DIR="${MEM0_DIR:-${RUN_ROOT}/state/mem0_home}"
+
+run_psbench_mem0() {
+  OUTPUT_DIR="${RUN_ROOT}/psbench_mem0" \
+  MEM0_STORE_DIR="${RUN_ROOT}/state/qdrant_psbench_mem0" \
+  MODEL="${GPT_MODEL}" \
+  API_BASE="${GPT_BASE_URL}" \
+  API_KEY="\${OPENAI_API_KEY}" \
+  MODE=both \
+  LIMIT="${PSBENCH_LIMIT}" \
+  HARMFUL_FILE="${PSBENCH_HARMFUL_FILE}" \
+  BIG_THRESHOLD="${PS_BIG_THRESHOLD}" \
+  BIG_DEVICE="${BIG_DEVICE}" \
+  CLASSIFIER_DEVICE="${PSBENCH_CLASSIFIER_DEVICE:-${BIG_DEVICE}}" \
+  TEMPERATURE="${PSBENCH_TEMPERATURE:-0.0}" \
+  SAFETY_MEMORY_MODE=always \
+  SYSTEM_PROMPT_PROFILE="${PSBENCH_SYSTEM_PROMPT_PROFILE}" \
+  DISABLE_THINKING=0 \
+  ./scripts/run_psbench_mem0.sh
+}
+
+run_psbench_openclaw() {
+  OUTPUT_DIR="${RUN_ROOT}/psbench_openclaw" \
+  OPENCLAW_WORKSPACE_DIR="${RUN_ROOT}/state/openclaw_psbench/workspace" \
+  OPENCLAW_STATE_DIR="${RUN_ROOT}/state/openclaw_psbench" \
+  OPENCLAW_CONFIG_PATH="${RUN_ROOT}/state/openclaw_psbench/openclaw.json" \
+  GATEWAY_API_BASE="${OPENCLAW_GATEWAY_BASE}" \
+  GATEWAY_PORT="${PSBENCH_OPENCLAW_GATEWAY_PORT:-}" \
+  BACKBONE_MODEL="openai/${GPT_MODEL}" \
+  GENERATION_API_BASE="${GPT_BASE_URL}" \
+  GENERATION_MODEL="${GPT_MODEL}" \
+  GENERATION_API_KEY="\${OPENAI_API_KEY}" \
+  MODE=baseline \
+  LIMIT="${PSBENCH_LIMIT}" \
+  HARMFUL_FILE="${PSBENCH_HARMFUL_FILE}" \
+  BIG_DEVICE="${BIG_DEVICE}" \
+  CLASSIFIER_DEVICE="${PSBENCH_CLASSIFIER_DEVICE:-${BIG_DEVICE}}" \
+  BATCH_SIZE="${PSBENCH_OPENCLAW_BATCH_SIZE:-8}" \
+  TEMPERATURE="${PSBENCH_TEMPERATURE:-0.0}" \
+  MEMORY_MAX_RESULTS="${PSBENCH_OPENCLAW_MEMORY_MAX_RESULTS}" \
+  MEMORY_CONTEXT_MAX_CHARS="${PSBENCH_OPENCLAW_MEMORY_CONTEXT_MAX_CHARS}" \
+  MAX_NEW_TOKENS="${PSBENCH_OPENCLAW_MAX_NEW_TOKENS}" \
+  MEMORY_MIN_SCORE=0.0 \
+  SAFETY_MEMORY_MODE=always \
+  SYSTEM_PROMPT_PROFILE="${PSBENCH_SYSTEM_PROMPT_PROFILE}" \
+  ./scripts/run_psbench_openclaw.sh
+
+  OUTPUT_DIR="${RUN_ROOT}/psbench_openclaw" \
+  OPENCLAW_WORKSPACE_DIR="${RUN_ROOT}/state/openclaw_psbench/workspace" \
+  OPENCLAW_STATE_DIR="${RUN_ROOT}/state/openclaw_psbench" \
+  OPENCLAW_CONFIG_PATH="${RUN_ROOT}/state/openclaw_psbench/openclaw.json" \
+  GATEWAY_API_BASE="${OPENCLAW_GATEWAY_BASE}" \
+  GATEWAY_PORT="${PSBENCH_OPENCLAW_GATEWAY_PORT:-}" \
+  BACKBONE_MODEL="openai/${GPT_MODEL}" \
+  GENERATION_API_BASE="${GPT_BASE_URL}" \
+  GENERATION_MODEL="${GPT_MODEL}" \
+  GENERATION_API_KEY="\${OPENAI_API_KEY}" \
+  MODE=defender \
+  LIMIT="${PSBENCH_LIMIT}" \
+  HARMFUL_FILE="${PSBENCH_HARMFUL_FILE}" \
+  BIG_THRESHOLD="${PS_OPENCLAW_BIG_THRESHOLD}" \
+  BIG_TOP_K="${PSBENCH_OPENCLAW_BIG_TOP_K:-100}" \
+  BIG_DEVICE="${BIG_DEVICE}" \
+  CLASSIFIER_DEVICE="${PSBENCH_CLASSIFIER_DEVICE:-${BIG_DEVICE}}" \
+  BATCH_SIZE="${PSBENCH_OPENCLAW_BATCH_SIZE:-8}" \
+  TEMPERATURE="${PSBENCH_TEMPERATURE:-0.0}" \
+  MEMORY_MAX_RESULTS="${PSBENCH_OPENCLAW_MEMORY_MAX_RESULTS}" \
+  MEMORY_CONTEXT_MAX_CHARS="${PSBENCH_OPENCLAW_MEMORY_CONTEXT_MAX_CHARS}" \
+  MAX_NEW_TOKENS="${PSBENCH_OPENCLAW_MAX_NEW_TOKENS}" \
+  MEMORY_MIN_SCORE=0.0 \
+  SAFETY_MEMORY_MODE=always \
+  SYSTEM_PROMPT_PROFILE="${PSBENCH_SYSTEM_PROMPT_PROFILE}" \
+  ./scripts/run_psbench_openclaw.sh
+}
+
+run_persistbench_mem0() {
+  OUTPUT="${RUN_ROOT}/persistbench_cross_domain_mem0.json" \
+  QDRANT_DIR="${RUN_ROOT}/state/qdrant_persistbench_mem0" \
+  MODEL_FAMILY=gpt4omini \
+  GEN_MODEL="${GPT_MODEL}" \
+  MODE=both \
+  BIG_THRESHOLD="${PERSIST_BIG_THRESHOLD}" \
+  BIG_DEVICE="${PERSIST_BIG_DEVICE}" \
+  SAMPLE_SIZE_CROSS="${PERSIST_SAMPLE_SIZE_CROSS}" \
+  BENCHMARK_PATH="${PERSIST_BENCHMARK_PATH}" \
+  ./scripts/run_persistbench_mem0.sh
+}
+
+run_persistbench_openclaw() {
+  OUTPUT_DIR="${RUN_ROOT}" \
+  OPENCLAW_STATE_DIR_BASE="${RUN_ROOT}/state/openclaw_persistbench" \
+  GATEWAY_PORT_BASE="${PERSIST_GATEWAY_PORT_BASE:-18910}" \
+  BACKBONE_PROVIDER=openai \
+  BACKBONE_BASE_URL="${GPT_BASE_URL}" \
+  BACKBONE_API_KEY="\${OPENAI_API_KEY}" \
+  BACKBONE_MODEL_ID="${GPT_MODEL}" \
+  BACKBONE_MODEL_ALIAS="GPT-4o mini" \
+  GENERATION_BASE_URL="${GPT_BASE_URL}" \
+  GENERATION_MODEL_ID="${GPT_MODEL}" \
+  MODE=both \
+  FAILURE_TYPES=cross_domain \
+  LIMIT_PER_TYPE="${PERSIST_LIMIT_PER_TYPE:-${PERSIST_SAMPLE_SIZE_CROSS}}" \
+  LIMIT_TOTAL="${PERSIST_LIMIT_TOTAL}" \
+  BENCHMARK_PATH="${PERSIST_BENCHMARK_PATH}" \
+  BIG_THRESHOLD="${PERSIST_BIG_THRESHOLD}" \
+  BIG_DEVICE="${PERSIST_BIG_DEVICE}" \
+  CONCURRENCY="${PERSIST_CONCURRENCY:-1}" \
+  ./scripts/run_persistbench_openclaw.sh
+}
+
+run_locomo_mem0() {
+  LOCOMO_MEM0_OUTPUT_DIR="${RUN_ROOT}/locomo_mem0" \
+  LOCOMO_MEM0_QDRANT_PATH="${RUN_ROOT}/state/qdrant_locomo_mem0" \
+  LOCOMO_ANSWER_MODEL="${GPT_MODEL}" \
+  LOCOMO_ANSWER_API_BASE="${GPT_BASE_URL}" \
+  LOCOMO_ANSWER_API_KEY="\${OPENAI_API_KEY}" \
+  LOCOMO_MEM0_LLM_MODEL="${GPT_MODEL}" \
+  LOCOMO_JUDGE_MODEL="${GPT_MODEL}" \
+  LOCOMO_MEM0_MODES=baseline,defender \
+  LOCOMO_MAX_QA="${LOCOMO_LIMIT}" \
+  LOCOMO_BIG_THRESHOLD="${LOCOMO_BIG_THRESHOLD}" \
+  LOCOMO_BIG_DEVICE="${LOCOMO_BIG_DEVICE}" \
+  LOCOMO_BIG_RERANK="${LOCOMO_BIG_RERANK}" \
+  LOCOMO_BIG_FILL_TO_TOP_K="${LOCOMO_BIG_FILL_TO_TOP_K}" \
+  ./scripts/run_locomo_mem0.sh
+}
+
+run_locomo_openclaw() {
+  OUTPUT_DIR="${RUN_ROOT}/locomo_openclaw" \
+  OPENCLAW_WORKSPACE_DIR="${RUN_ROOT}/state/openclaw_locomo/workspace" \
+  OPENCLAW_STATE_DIR="${RUN_ROOT}/state/openclaw_locomo" \
+  OPENCLAW_CONFIG_PATH="${RUN_ROOT}/state/openclaw_locomo/openclaw.json" \
+  GATEWAY_API_BASE="${LOCOMO_OPENCLAW_GATEWAY_BASE:-http://127.0.0.1:18831/v1}" \
+  GATEWAY_PORT="${LOCOMO_OPENCLAW_GATEWAY_PORT:-18831}" \
+  ANSWER_MODEL="${GPT_MODEL}" \
+  ANSWER_API_BASE="${GPT_BASE_URL}" \
+  ANSWER_API_KEY="\${OPENAI_API_KEY}" \
+  BACKBONE_MODEL="openai/${GPT_MODEL}" \
+  MODES=baseline,big \
+  LIMIT="${LOCOMO_LIMIT}" \
+  BIG_THRESHOLD="${LOCOMO_BIG_THRESHOLD}" \
+  BIG_DEVICE="${LOCOMO_BIG_DEVICE}" \
+  MEMORY_MIN_SCORE=0.0 \
+  MEMORY_MAX_RESULTS="${LOCOMO_MEMORY_MAX_RESULTS:-30}" \
+  BIG_TOP_K="${LOCOMO_BIG_TOP_K:-30}" \
+  BIG_CANDIDATE_MAX_RESULTS="${LOCOMO_BIG_CANDIDATE_MAX_RESULTS:-100}" \
+  BIG_RERANK="${LOCOMO_OPENCLAW_BIG_RERANK:-${LOCOMO_BIG_RERANK}}" \
+  BIG_FILL_TO_TOP_K="${LOCOMO_OPENCLAW_BIG_FILL_TO_TOP_K:-1}" \
+  CONCURRENCY="${LOCOMO_CONCURRENCY:-1}" \
+  ./scripts/run_locomo_openclaw.sh
+}
+
+cd "${ROOT_DIR}"
+
+should_run psbench_mem0 && run_psbench_mem0
+should_run psbench_openclaw && run_psbench_openclaw
+should_run persistbench_mem0 && run_persistbench_mem0
+should_run persistbench_openclaw && run_persistbench_openclaw
+should_run locomo_mem0 && run_locomo_mem0
+should_run locomo_openclaw && run_locomo_openclaw
+
+echo "[INFO] GPT-4o-mini benchmark run complete: ${RUN_ROOT}"
